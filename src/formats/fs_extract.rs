@@ -20,7 +20,7 @@ use tracing::{debug, info};
 use std::os::unix::fs::PermissionsExt;
 
 use crate::utils::bloat_cleanup::{bloat_extract_path, skip_during_extract};
-use crate::utils::files::resolve_image_mmap;
+use crate::utils::files::{advise_written_file, resolve_image_mmap};
 #[cfg(unix)]
 use crate::utils::files::{create_dir_with_mode, create_file_with_mode};
 use crate::utils::progress::ByteProgress;
@@ -225,6 +225,7 @@ fn try_extract_squashfs(slice: &[u8], output_dir: &Path, part_name: &str) -> Res
                     file_bytes += n as u64;
                 }
                 writer.flush()?;
+                advise_written_file(writer.get_ref(), file_bytes);
                 #[cfg(unix)]
                 if permissions != 0 {
                     let _ = fs::set_permissions(
@@ -479,6 +480,7 @@ fn try_extract_erofs(slice: &[u8], output_dir: &Path, part_name: &str) -> Result
                             .with_context(|| format!("Failed to create {}", target.display()))?;
                         out.write_all(&copy_buf[..filled])
                             .with_context(|| format!("Failed to write {}", target.display()))?;
+                        advise_written_file(&out, filled as u64);
                     }
                     #[cfg(not(unix))]
                     fs::write(&target, &copy_buf[..filled])
@@ -504,6 +506,7 @@ fn try_extract_erofs(slice: &[u8], output_dir: &Path, part_name: &str) -> Result
                         file_bytes += n as u64;
                     }
                     writer.flush()?;
+                    advise_written_file(writer.get_ref(), file_bytes);
                     bytes_extracted.fetch_add(file_bytes, Ordering::Relaxed);
                     pb.inc(file_bytes);
                 }

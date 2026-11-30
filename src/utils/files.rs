@@ -127,8 +127,92 @@ pub fn can_use_anon_mmap(needed_bytes: u64) -> bool {
         return false;
     }
     let avail = available_ram_bytes();
-    avail > needed_bytes.saturating_add(2 * 1024 * 1024 * 1024)
+    avail > needed_bytes.saturating_add(4 * 1024 * 1024 * 1024)
 }
+
+/// Choose a default Rayon worker count that leaves CPU headroom for the host OS
+/// and desktop UI so bulk extraction does not starve interactive tasks.
+pub fn default_worker_threads() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus >= 4 {
+        cpus - 2
+    } else if cpus >= 2 {
+        cpus - 1
+    } else {
+        1
+    }
+}
+
+/// Configure Rayon's global thread pool with desktop-friendly headroom unless
+/// the caller explicitly set `RAYON_NUM_THREADS`.
+pub fn configure_rayon_pool() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return;
+    }
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(default_worker_threads())
+        .build_global();
+}
+
+/// Lower CPU niceness and (on Linux) I/O scheduling priority so bulk firmware
+/// extraction yields to interactive desktop workloads without sacrificing
+/// throughput on an idle machine.
+pub fn configure_process_nice_and_ioprio() {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        unsafe {
+            let _ = setpriority(PRIO_PROCESS, 0, 10);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        unsafe extern "C" {
+            fn syscall(num: core::ffi::c_long, ...) -> core::ffi::c_long;
+        }
+        #[cfg(target_arch = "x86_64")]
+        const SYS_IOPRIO_SET: core::ffi::c_long = 251;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_IOPRIO_SET: core::ffi::c_long = 30;
+        const IOPRIO_WHO_PROCESS: i32 = 1;
+        // Best-effort class (2), lowest priority (7).
+        const IOPRIO_BE_LOWEST: i32 = (2 << 13) | 7;
+        unsafe {
+            let _ = syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, 0i32, IOPRIO_BE_LOWEST);
+        }
+    }
+}
+
+/// Hint the kernel to drop page-cache pages for a newly written output file
+/// once clean, so multi-GiB extractions do not evict desktop applications into
+/// swap. Non-blocking: does not force synchronous writeback.
+#[cfg(target_os = "linux")]
+pub fn advise_written_file(file: &File, bytes_written: u64) {
+    const MIN_ADVISE_BYTES: u64 = 1024 * 1024;
+    if bytes_written < MIN_ADVISE_BYTES {
+        return;
+    }
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn advise_written_file(_file: &File, _bytes_written: u64) {}
 
 pub fn register_in_memory_image(key: PathBuf, mmap: Arc<Mmap>) {
     IN_MEM_IMAGES.lock().unwrap().insert(key, mmap);
@@ -356,4 +440,43 @@ pub fn flatten_dir(dir: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn default_worker_threads_leaves_headroom_when_possible() {
+        let workers = default_worker_threads();
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        assert!(workers >= 1);
+        if cpus >= 4 {
+            assert_eq!(workers, cpus - 2);
+        } else if cpus >= 2 {
+            assert_eq!(workers, cpus - 1);
+        } else {
+            assert_eq!(workers, 1);
+        }
+    }
+
+    #[test]
+    fn advise_written_helpers_handle_empty_small_and_large_files() {
+        let dir = std::env::temp_dir().join(format!("dumprs_advise_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+
+        let mut f = File::create(&path).unwrap();
+        advise_written_file(&f, 0);
+
+        let data = vec![0xABu8; 2 * 1024 * 1024];
+        f.write_all(&data).unwrap();
+        f.flush().unwrap();
+        advise_written_file(&f, data.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

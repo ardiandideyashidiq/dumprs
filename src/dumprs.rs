@@ -78,12 +78,23 @@ pub fn dumprs(file: &Path, output_path: &Path, options: &DumpOptions) -> Result<
         && let Ok(entries) = fs::read_dir(output_path)
     {
         let stale_dir = raw_images_path.join(".stale");
+        // Clear any leftover `.stale` directory from a previously interrupted
+        // run so renames into it cannot collide with existing subdirectories.
+        if stale_dir.exists() {
+            let _ = rmtree_recursive(&stale_dir);
+        }
         for entry in entries.filter_map(|e| e.ok()) {
             let name = entry.file_name();
             if name != "temp_extracted_archive" && name != "temp_raw_images" {
                 let _ = fs::create_dir_all(&stale_dir);
                 let _ = fs::rename(entry.path(), stale_dir.join(&name));
             }
+        }
+        // Remove stale outputs immediately before Step 1 starts writing so we
+        // do not hold 2x disk usage or compete with pending writeback from a
+        // previous run on the same target directory.
+        if stale_dir.exists() {
+            let _ = rmtree_recursive(&stale_dir);
         }
     }
 

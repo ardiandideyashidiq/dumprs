@@ -4,6 +4,7 @@ use std::env;
 use std::path::PathBuf;
 
 use ::dumprs::formats::erofs_writer::{ErofsRepackOptions, repack_erofs};
+use ::dumprs::utils::files::{configure_process_nice_and_ioprio, configure_rayon_pool};
 use ::dumprs::utils::fs_metadata::{FilesystemType, FsMetadataOptions, GenerationMode};
 use ::dumprs::utils::progress::init_logging;
 use ::dumprs::{DumpOptions, dumprs};
@@ -123,6 +124,8 @@ struct RepackArgs {
 fn main() -> Result<()> {
     let args = Args::parse();
     init_logging();
+    configure_process_nice_and_ioprio();
+    configure_rayon_pool();
 
     if let Some(Commands::Repack(repack)) = args.command {
         return run_repack(repack);

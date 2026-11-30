@@ -6,7 +6,7 @@ use memmap2::{Mmap, MmapMut, MmapOptions};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -68,6 +68,98 @@ impl Drop for ZipPageGuard {
                 );
             }
         }
+    }
+}
+
+/// A `BufRead` wrapper over a memory-mapped ZIP slice that incrementally
+/// releases consumed page-cache pages on Linux (`MADV_DONTNEED`) every 32 MiB.
+///
+/// Without incremental release, decompressing a 5+ GiB `super.img` entry keeps
+/// the entire compressed ZIP resident alongside the 6+ GiB anonymous output
+/// buffer (~11.7 GiB RSS), forcing the kernel to swap out desktop apps.
+struct MadviseSliceReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    released_up_to: usize,
+}
+
+impl<'a> MadviseSliceReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            released_up_to: 0,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn system_page_size() -> usize {
+        static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PAGE_SIZE.get_or_init(|| {
+            unsafe extern "C" {
+                fn sysconf(name: i32) -> core::ffi::c_long;
+            }
+            // `_SC_PAGESIZE` is 30 on Linux across architectures.
+            const SC_PAGESIZE: i32 = 30;
+            let sz = unsafe { sysconf(SC_PAGESIZE) };
+            if sz > 0 && (sz as usize).is_power_of_two() {
+                sz as usize
+            } else {
+                4096
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn maybe_release(&mut self) {
+        const RELEASE_STEP: usize = 32 * 1024 * 1024;
+        if self.pos.saturating_sub(self.released_up_to) < RELEASE_STEP {
+            return;
+        }
+        let page_size = Self::system_page_size();
+        let base_addr = self.data.as_ptr() as usize;
+        let cur_addr = base_addr + self.pos;
+        let start_addr = (base_addr + self.released_up_to).next_multiple_of(page_size);
+        let end_addr = cur_addr & !(page_size - 1);
+        if end_addr > start_addr {
+            unsafe extern "C" {
+                fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+            }
+            const MADV_DONTNEED: i32 = 4;
+            unsafe {
+                let _ = madvise(
+                    start_addr as *mut core::ffi::c_void,
+                    end_addr - start_addr,
+                    MADV_DONTNEED,
+                );
+            }
+            self.released_up_to = end_addr - base_addr;
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn maybe_release(&mut self) {}
+}
+
+impl Read for MadviseSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = &self.data[self.pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        self.maybe_release();
+        Ok(n)
+    }
+}
+
+impl BufRead for MadviseSliceReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(&self.data[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.data.len());
+        self.maybe_release();
     }
 }
 
@@ -537,7 +629,9 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                                     let end_off = if compression == zip::CompressionMethod::Deflated
                                         && comp_end <= mmap.len()
                                     {
-                                        let mut dec = DeflateDecoder::new(&mmap[start..comp_end]);
+                                        let mut dec = DeflateDecoder::new(MadviseSliceReader::new(
+                                            &mmap[start..comp_end],
+                                        ));
                                         extract_stream_to_anon(
                                             &mut dec,
                                             &[],
@@ -596,7 +690,9 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                                         == zip::CompressionMethod::Deflated
                                         && comp_end <= mmap.len()
                                     {
-                                        let mut dec = DeflateDecoder::new(&mmap[start..comp_end]);
+                                        let mut dec = DeflateDecoder::new(MadviseSliceReader::new(
+                                            &mmap[start..comp_end],
+                                        ));
                                         extract_stream_or_sparse(&mut dec, file, true, buf, &pb)?
                                     } else if compression == zip::CompressionMethod::Stored
                                         && comp_end <= mmap.len()
@@ -629,7 +725,7 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                         && comp_end <= mmap.len()
                         && can_use_anon_mmap(size)
                     {
-                        let comp_slice = &mmap[start..comp_end];
+                        let comp_slice = MadviseSliceReader::new(&mmap[start..comp_end]);
                         let mut dec = DeflateDecoder::new(comp_slice);
                         let mut head = [0u8; 64];
                         let mut got = 0usize;
@@ -809,7 +905,8 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                     } else if compression == zip::CompressionMethod::Deflated
                         && comp_end <= mmap.len()
                     {
-                        let mut dec = DeflateDecoder::new(&mmap[start..comp_end]);
+                        let mut dec =
+                            DeflateDecoder::new(MadviseSliceReader::new(&mmap[start..comp_end]));
                         let (was_sparse, end_off) = if size >= 128 * 1024 * 1024 {
                             extract_stream_or_sparse_pipelined(dec, &out_file, is_img, &pb)?
                         } else {
