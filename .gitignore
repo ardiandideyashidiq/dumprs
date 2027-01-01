@@ -2,5 +2,5 @@
 **/*.rs.bk
 *.log
 Infinix-Note-12-X670-13-11/
-temp_*
+temp_*/
 *.unsparsed.img
