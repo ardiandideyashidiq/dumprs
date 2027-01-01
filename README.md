@@ -22,9 +22,36 @@ High-performance Rust extractor for Android firmware and OTA images, based on [d
 
 ## Installation
 
-### Prebuilt binaries (nightly)
+### Quick install (prebuilt binary)
 
-Automated nightly builds are published for two Linux targets:
+Install the latest nightly Linux binary (`x86_64` or `aarch64`) into `~/.local/bin` with SHA-256 verification:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ardiandideyashidiq/dumprs/main/install.sh | sh
+```
+
+If `~/.local/bin` is not in your `PATH`, add it to your shell profile:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Customize the destination directory or release tag with environment variables:
+
+```bash
+# Install to a custom local directory
+curl -fsSL https://raw.githubusercontent.com/ardiandideyashidiq/dumprs/main/install.sh | DUMPRS_INSTALL_DIR="$HOME/bin" sh
+
+# Install system-wide
+curl -fsSL https://raw.githubusercontent.com/ardiandideyashidiq/dumprs/main/install.sh | sudo DUMPRS_INSTALL_DIR=/usr/local/bin sh
+
+# Install a specific release tag (default: nightly)
+curl -fsSL https://raw.githubusercontent.com/ardiandideyashidiq/dumprs/main/install.sh | DUMPRS_VERSION=nightly sh
+```
+
+### Prebuilt binaries (manual download)
+
+Every push to `main` triggers [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml), which builds and publishes binaries for two Linux targets:
 
 | Target | Architecture | Asset |
 | :--- | :--- | :--- |
